@@ -17,6 +17,7 @@ inline size_t index(Id id)
 }
 class Service final : public host::IAllocator, public host::IMemoryStats
 {
+    std::mutex sampling_;
     static host::ModuleMemoryStats convert(Id id, const Row &r)
     {
         return {id, r.total(), r.peak, r.allocations, r.frees, r.failures};
@@ -44,7 +45,7 @@ class Service final : public host::IAllocator, public host::IMemoryStats
     {
         if (index(id) >= count)
             return {};
-        return convert(id, ledger.snapshot().rows[index(id)]);
+        return convert(id, ledger.module(index(id)));
     }
     host::GlobalMemoryStats QueryAll() const override
     {
@@ -73,10 +74,13 @@ class Service final : public host::IAllocator, public host::IMemoryStats
     // Host calls this from an existing sampling point. No device work in CLI callbacks.
     void sample(const UTE::MemPoolStats &s)
     {
-        pool.publish({s.chargedBytes, s.registeredBytes, s.peakBytes, s.pinCount, s.quarantinedSegments});
+        pool.publish({s.chargedBytes, s.registeredBytes, s.peakBytes, s.pinCount, s.quarantinedSegments,
+                      s.reservedVaBytes, s.small.outstandingBlocks, s.large.outstandingBlocks, s.growFailures,
+                      s.retireFailures});
     }
     bool refresh(const UTE::MemPool &p)
     {
+        std::lock_guard<std::mutex> guard(sampling_);
         UTE::MemPoolStats s{};
         if (p.GetStats(s) != UTE::MEM_SUCCESS)
         {
@@ -120,9 +124,12 @@ inline cli::Registration install(cli::Runtime &runtime, const std::string &id, s
                          PoolView v;
                          if (!service->pool.read(v, std::chrono::seconds(5)))
                              return out.Error("STALE");
-                         out.Printf("charged=%ju registered=%ju peak_capacity=%ju pins=%ju quarantined_segments=%ju\n",
+                         out.Printf("charged=%ju registered=%ju peak_capacity=%ju pins=%ju quarantined_segments=%ju "
+                                    "reserved_va=%ju small_live=%ju large_live=%ju grow_errors=%ju retire_errors=%ju\n",
                                     uintmax_t(v.charged), uintmax_t(v.registered), uintmax_t(v.peak_capacity),
-                                    uintmax_t(v.pins), uintmax_t(v.quarantined_segments));
+                                    uintmax_t(v.pins), uintmax_t(v.quarantined_segments), uintmax_t(v.reserved_va),
+                                    uintmax_t(v.small_live), uintmax_t(v.large_live), uintmax_t(v.grow_errors),
+                                    uintmax_t(v.retire_errors));
                      })}};
         }});
 }

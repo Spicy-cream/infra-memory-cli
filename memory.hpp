@@ -1,13 +1,15 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
-#include <unordered_map>
+#include <new>
 
 namespace metering
 {
@@ -26,101 +28,179 @@ template <size_t N> struct Snapshot
     Bytes current{}, peak{}, pending{}, limit{}, bad_events{};
 };
 
-// One ledger per accounting domain. Callers must drain consumers before destruction.
+// One domain per host. Drain clients before destruction. Only original live
+// pointers can be released; pointer reuse cannot carry a generation.
 template <size_t N> class Ledger
 {
+    static_assert(N > 0);
+    static constexpr Bytes ceiling = std::numeric_limits<Bytes>::max();
+    // Headers and payload share one allocation. Walk only trusted nodes: an
+    // arbitrary caller address is never dereferenced to discover its header.
     struct Block
     {
-        size_t owner;
+        Block *next;
+        void *payload;
         Bytes bytes;
     };
-    mutable std::mutex mutex_;
-    Snapshot<N> s_;
-    std::unordered_map<void *, Block> blocks_;
-    static constexpr Bytes ceiling = std::numeric_limits<Bytes>::max();
-    void failed(size_t owner)
+    static constexpr size_t buckets = 4096;
+    struct alignas(64) Account
     {
-        if (owner < N)
-            ++s_.rows[owner].failures;
-        else
-            ++s_.bad_events;
+        mutable std::mutex mu;
+        Row row;
+        std::array<Block *, buckets> head{};
+    };
+    std::unique_ptr<Account[]> accounts_{new Account[N]};
+    const Bytes limit_;
+    // charged includes in-progress reservations. Per-owner locks publish rows;
+    // atomic arithmetic supplies one total order per counter.
+    std::atomic<Bytes> charged_{0}, live_{0}, peak_{0}, bad_{0};
+    static constexpr auto relaxed = std::memory_order_relaxed;
+    static size_t slot(void *p)
+    {
+        auto x = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p));
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        return (x ^ (x >> 33)) % buckets;
+    }
+    bool reserve(Bytes n, Bytes cap)
+    {
+        auto used = charged_.load(relaxed);
+        while (used <= cap && n <= cap - used)
+        {
+            if (charged_.compare_exchange_weak(used, used + n, relaxed))
+                return true;
+        }
+        return false;
+    }
+    void fail(size_t owner)
+    {
+        if (owner >= N)
+        {
+            bad_.fetch_add(1, relaxed);
+            return;
+        }
+        auto &a = accounts_[owner];
+        std::lock_guard<std::mutex> g(a.mu);
+        ++a.row.failures;
     }
     void add(Row &r, Bytes n)
     {
-        s_.current += n;
-        s_.peak = std::max(s_.peak, s_.current);
+        auto now = live_.fetch_add(n, relaxed) + n;
+        auto old = peak_.load(relaxed);
+        while (old < now && !peak_.compare_exchange_weak(old, now, relaxed))
+        {
+        }
         r.peak = std::max(r.peak, r.total());
         ++r.allocations;
     }
+    void debit(Row &r, Bytes n)
+    {
+        live_.fetch_sub(n, relaxed);
+        charged_.fetch_sub(n, relaxed);
+        ++r.frees;
+    }
+    // Common path locks only the supplied owner. Slow-path lookup never
+    // dereferences an untrusted address or holds two account locks.
+    Block *unlink(size_t id, void *p, size_t k)
+    {
+        auto &a = accounts_[id];
+        std::lock_guard<std::mutex> guard(a.mu);
+        auto link = &a.head[k];
+        while (*link && (*link)->payload != p)
+            link = &(*link)->next;
+        if (!*link)
+            return nullptr;
+        auto b = *link;
+        *link = b->next;
+        a.row.live -= b->bytes;
+        debit(a.row, b->bytes);
+        return b;
+    }
+    // Full snapshots and peak resets acquire accounts in ascending order.
+    auto freeze() const
+    {
+        std::array<std::unique_lock<std::mutex>, N> locks;
+        for (size_t i = 0; i < N; ++i)
+            locks[i] = std::unique_lock<std::mutex>(accounts_[i].mu);
+        return locks;
+    }
 
   public:
-    explicit Ledger(Bytes limit = 0)
+    explicit Ledger(Bytes limit = 0) : limit_(limit)
     {
-        s_.limit = limit;
     }
     ~Ledger()
     {
-        for (auto &b : blocks_)
-            std::free(b.first);
+        for (size_t i = 0; i < N; ++i)
+            for (auto b : accounts_[i].head)
+                while (b)
+                {
+                    auto next = b->next;
+                    std::free(b);
+                    b = next;
+                }
+    }
+    Row module(size_t i) const
+    {
+        if (i >= N)
+            return {};
+        auto &a = accounts_[i];
+        std::lock_guard<std::mutex> g(a.mu);
+        return a.row;
     }
     Snapshot<N> snapshot() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return s_;
+        Snapshot<N> s;
+        auto locks = freeze();
+        for (size_t i = 0; i < N; ++i)
+            s.rows[i] = accounts_[i].row;
+        s.limit = limit_;
+        s.current = live_.load(relaxed);
+        s.peak = peak_.load(relaxed);
+        s.pending = charged_.load(relaxed) - s.current;
+        s.bad_events = bad_.load(relaxed);
+        return s;
     }
     void reset_peaks()
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        s_.peak = s_.current;
-        for (auto &r : s_.rows)
-            r.peak = r.total();
+        auto locks = freeze();
+        peak_.store(live_.load(relaxed), relaxed);
+        for (size_t i = 0; i < N; ++i)
+            accounts_[i].row.peak = accounts_[i].row.total();
     }
     void *allocate(size_t owner, size_t n, size_t alignment = alignof(std::max_align_t))
     {
+        constexpr auto max = std::numeric_limits<size_t>::max();
+        if (owner >= N || !n || !alignment || (alignment & (alignment - 1)) ||
+            n > max - sizeof(Block) - (alignment - 1) || !reserve(n, limit_ ? limit_ : ceiling))
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto cap = s_.limit ? s_.limit : ceiling;
-            if (owner >= N || !n || !alignment || (alignment & (alignment - 1)) || s_.current > cap ||
-                s_.pending > cap - s_.current || n > cap - s_.current - s_.pending)
-            {
-                failed(owner);
-                return nullptr;
-            }
-            s_.pending += n;
-        }
-        void *p = nullptr;
-        if (posix_memalign(&p, std::max(alignment, sizeof(void *)), n) != 0)
-            p = nullptr;
-        std::lock_guard<std::mutex> lock(mutex_);
-        s_.pending -= n;
-        if (p)
-        {
-            try
-            {
-                blocks_.emplace(p, Block{owner, n});
-            }
-            catch (...)
-            {
-                std::free(p);
-                p = nullptr;
-            }
-        }
-        if (!p)
-        {
-            failed(owner);
+            fail(owner);
             return nullptr;
         }
-        auto &r = s_.rows[owner];
-        r.live += n;
-        add(r, n);
+        size_t room = n + alignment - 1;
+        auto raw = std::malloc(sizeof(Block) + room);
+        if (!raw)
+        {
+            charged_.fetch_sub(n, relaxed);
+            fail(owner);
+            return nullptr;
+        }
+        void *p = static_cast<unsigned char *>(raw) + sizeof(Block);
+        std::align(alignment, n, p, room);
+        auto k = slot(p);
+        auto &a = accounts_[owner];
+        std::lock_guard<std::mutex> g(a.mu);
+        auto &head = a.head[k];
+        head = new (raw) Block{head, p, n};
+        a.row.live += n;
+        add(a.row, n);
         return p;
     }
     void *zero(size_t owner, size_t count, size_t size)
     {
         if (!size || count > std::numeric_limits<size_t>::max() / size)
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failed(owner);
+            fail(owner);
             return nullptr;
         }
         auto p = allocate(owner, count * size);
@@ -128,44 +208,39 @@ template <size_t N> class Ledger
             std::memset(p, 0, count * size);
         return p;
     }
-    // A mismatched owner is diagnosed; debit the original owner.
     bool release(void *p, size_t owner)
     {
         if (!p)
             return true;
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto i = blocks_.find(p);
-        if (i == blocks_.end())
+        auto k = slot(p);
+        auto b = owner < N ? unlink(owner, p, k) : nullptr;
+        if (!b)
         {
-            ++s_.bad_events;
-            return false;
+            bad_.fetch_add(1, relaxed);
+            for (size_t i = 0; i < N && !b; ++i)
+                if (i != owner)
+                    b = unlink(i, p, k);
         }
-        auto b = i->second;
-        if (b.owner != owner)
-            ++s_.bad_events;
-        auto &r = s_.rows[b.owner];
-        std::free(p);
-        blocks_.erase(i);
-        r.live -= b.bytes;
-        s_.current -= b.bytes;
-        ++r.frees;
+        if (!b)
+            return false;
+        std::free(b);
         return true;
     }
-    // External allocations have already happened. Never pretend they were denied.
     bool external(size_t owner, Bytes n, bool increase)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
         if (owner >= N || !n)
         {
-            ++s_.bad_events;
+            bad_.fetch_add(1, relaxed);
             return false;
         }
-        auto &r = s_.rows[owner];
+        auto &a = accounts_[owner];
+        std::lock_guard<std::mutex> g(a.mu);
+        auto &r = a.row;
         if (increase)
         {
-            if (n > ceiling - s_.current - s_.pending)
+            if (!reserve(n, ceiling))
             {
-                ++s_.bad_events;
+                bad_.fetch_add(1, relaxed);
                 return false;
             }
             r.external += n;
@@ -175,12 +250,11 @@ template <size_t N> class Ledger
         {
             if (n > r.external)
             {
-                ++s_.bad_events;
+                bad_.fetch_add(1, relaxed);
                 return false;
             }
             r.external -= n;
-            s_.current -= n;
-            ++r.frees;
+            debit(r, n);
         }
         return true;
     }

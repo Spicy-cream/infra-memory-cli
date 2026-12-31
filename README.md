@@ -1,8 +1,10 @@
 # Infra CLI 与内存管理总体设计及开发方案
 
-**v0.1 · 独立验证版 · Linux / C++17**
+**v0.2 · CPU 联调版 · Linux / C++17**
 
 先统一内存归属和统计，再逐步迁移分配入口。已有内存池继续管理注册段、块引用和回收。已有 CLI 继续负责会话、命令注册、执行与分页。本仓实现通用内存账本、池快照缓存和三个只读查询，默认构建不依赖业务仓库。
+
+[v0.2 实现、预算边界、测试与性能报告](VALIDATION.md)
 
 ## 1. 基线与结论
 
@@ -10,7 +12,7 @@
 
 | 基线 | 核对位置 | 结论 |
 |---|---|---|
-| dev_110 · 3ec6e3b9 | docs/new_arch 下的 mempool.md、UTE I/O 调度设计、UBP 南北向接口设计 | 池负责注册与回收。调度和 UBP 都需要公共统计和命令入口 |
+| dev_110 · 77db4979 | docs/new_arch 下的 mempool.md、UTE I/O 调度设计、UBP 南北向接口设计 | 池负责注册与回收。调度和 UBP 都需要公共统计和命令入口 |
 | 同一版本 | src/infra、src/ubp/include/infra 下的 i_infra_runtime.h、infra_allocator.h、infra_types.h、infra_cli.h | 当前公共契约放在 UBP 目录。沿用 ModuleId、IAllocator、IMemoryStats。移动头文件需要单独协调 |
 | V1 · 2ce376fe | src/ubsocket/csrc/common 下的 ubsocket_memory_budget.*、ubsocket_obj_statistics.h 及 core/ubsocket_bigdata.cpp | 连接额度、对象计数和通用内存记账分层处理 |
 | PR #73 · 1f74400e | src/infra/cli 的 commands/cli_commands.*、registry/command.h、server/cli_server.cpp | 复用命令组、只读回调、限额输出与注销排空。该提交作为独立依赖验证 |
@@ -62,7 +64,7 @@ V1 的发送等待、RX 链表标志及底层释放函数依赖连接和 UMQ。�
 进程宿主创建一个共享 Service，所有实例使用同一账本。独立创建多个 Service 会形成多个预算域。调用方必须保持 Service 存活直到所有指针归还。
 
 1. Alloc 校验模块、正数长度、二次幂对齐及剩余额度。Calloc 先查乘法溢出。
-2. 锁内预留 pending，再到锁外调用系统分配器。系统申请失败或归属表插入失败时撤销预留并释放已取得的块。
+2. 以原子 CAS 预留额度，系统申请失败时撤销预留。块头和对齐载荷一次分配，按模块加锁挂入固定桶。
 3. 成功后把 pending 转为 live，同时更新模块和全局峰值。峰值按同一时刻的总量计算。
 4. Free 用原始地址查归属。传错模块时增加 bad_events 并按原归属结算。未知地址被拒绝。空指针无操作。裸地址无法区分地址复用后的旧指针，调用方仍须保证一次释放。
 5. QueryModule、QueryAll 返回快照。ResetPeaks 将峰值重置为当前值，仅供宿主调用，CLI 不提供写操作。
@@ -92,13 +94,13 @@ current = 所有模块的 live + external。pending 参与准入，不进入成�
 | registeredBytes | 注册字节，不能叠加到 chargedBytes |
 | peakBytes | 在用块容量峰值，不含线程缓存 |
 | pinCount、quarantinedSegments | 引用及隔离段数量，不能直接当作字节 |
-| small、large、usedByUsage | 块分类与用途统计，二期按原单位展示 |
+| small、large、usedByUsage | 已展示两类在用块数，按用途分组留待后续 |
 
 GetStats 依次采集多个计数，按观察值使用。释放 Pin、结束 DMA、注销和隔离解除仍由协议、池与设备侧判断。采样失败、命令取消和 CLI 注销均不得触发资源归还。
 
 ## 5. CLI 对接
 
-PR #73 的 RegisterCommands 接收 Provider，生成 CommandGroup 并返回 Registration。bridge.hpp 只注册 memory.stats 一组。回调捕获共享 Service，通过 CliWriter 输出。模块列表使用固定数组快照，输出失败立即停止。
+PR #73 的 RegisterCommands 接收 Provider，生成 CommandGroup 并返回 Registration。bridge.hpp 只注册 memory.stats 一组。回调捕获共享 Service，通过 CliWriter 输出。单模块查询只锁对应模块，全局快照按编号依次锁住全部模块并复制固定数组，释放锁后再格式化。模块列表使用固定数组快照，输出失败立即停止。
 
 | 命令 | 用途 |
 |---|---|
@@ -106,7 +108,7 @@ PR #73 的 RegisterCommands 接收 Provider，生成 CommandGroup 并返回 Regi
 | infra memory show modules | 逐模块查看直接占用、外部占用、峰值与失败次数 |
 | infra memory show pool | 展示最近一次池样本，过期显示 STALE |
 
-已有 ICliRegistry 使用点分名称、同步响应和可选 JSON。PR #73 使用分层视图、可取消写入和注册句柄。两套接口不能直接互换。首版走 PR 原生注册，不实现通用 Execute 转发。后续若需接入旧命令，先建立允许名单，逐条声明参数、输出上限、命令冲突和注销策略，再由命令所属方审核。不能把任意旧处理器直接挂到只读入口。
+已有 ICliRegistry 使用点分名称、同步响应和可选 JSON。PR #73 使用分层视图、可取消写入和注册句柄。两套接口不能直接互换。当前走 PR 原生注册，不实现通用 Execute 转发。后续若需接入旧命令，先建立允许名单，逐条声明参数、输出上限、命令冲突和注销策略，再由命令所属方审核。不能把任意旧处理器直接挂到只读入口。
 
 生命周期顺序为创建共享服务、启动 CLI、注册命令、开始采样。停止时先停采样，再 UnregisterCommands 并确认排空，最后释放上下文。若注销失败，保留注册句柄与服务，核对 Runtime 停止结果后重试。CLI 的停止与内存池 UnInit 独立。
 
@@ -134,22 +136,21 @@ cmake --build host-build -j
 ctest --test-dir host-build -V
 ~~~
 
-host_test.cpp 以真实 IAllocator 与 IMemoryStats 头文件编译，用实际 PR 服务端启动本地 Unix socket。host_test.py 启动同版 cli-client，查询三个命令、退出并检查资源归零。测试以真实 MemPoolStats 类型注入固定值，未链接设备实现，未执行真机 GetStats。
+host_test.cpp 以真实 IAllocator 与 IMemoryStats 头文件编译，用实际 PR 服务端启动本地 Unix socket。host_test.py 启动同版 cli-client，查询三个命令、退出并检查资源归零。测试直接链接上游 ute_mempool_core，调用真实 Init、Allocate、GetStats、Deallocate、UnInit。cpu_registration.cpp 只为测试提供设备注册边界，不加入生产构建。
 
 | 已执行场景 | 结果 |
 |---|---|
-| Linux / GCC 独立与可选宿主测试 | 3/3 通过 |
-| Clang ASan + UBSan 独立测试 | 2/2 通过 |
-| 8 线程各 5000 次申请尝试 | 预留与当前量之和满足 128 B 测试预算，最终归零 |
-| 跨线程释放、错误归属、异常对齐、乘法溢出、外部余额不足 | 测试通过 |
-| UDS 查询 | 256 B 直接申请 + 32 B 外部增量 = 288 B，重复发布 8192 B 池样本不改变总数 |
+| Linux / GCC Release 含宿主 | 5/5 通过，各项重复 20 轮 |
+| Clang ASan + UBSan 含宿主 | 5/5 通过 |
+| Clang TSan 独立测试 | 4/4 通过 |
+| 并发和异常 | 8 线程各 2 万次混合记账，同时读取快照与重置峰值。另测系统申请失败、跨线程归还、预算争抢、注册失败后重启 |
+| UDS 查询 | 256 B 直接申请 + 32 B 外部增量 = 288 B。真实池统计 16 MiB，重复读取不增加总数 |
 
-## 7. 开发分工与验收顺序
+## 7. 合入前分工
 
-1. **CLI 独立修复**。在 CLI 开发分支复测最后一个 Runtime 析构并重建、控制消息预留、bind 后端点检查失败回滚。保留原 76 项回归。此仓没有改动 PR #73。
-2. **内存核心评审**。确认单进程预算域、模块未知值策略、外部资源唯一计费方、上限配置来源。补分配故障注入、重复启动退出、模块限额和跨线程压力基线。
-3. **接入一个真实提供方**。先由宿主提供一个只读 UTE 样本。覆盖未启动、池忙、反复采样、关闭重建、隔离和恢复。检查 CLI 退出不会调用池释放。
-4. **验证资源不足时仍可诊断**。当前快照复制有界，但 PR 的输出和传输仍需要内存。为最小摘要设计有界预留，单测覆盖普通结果池耗尽、慢读与注销竞争。
-5. **性能与工程准入**。账本当前使用互斥锁和逐地址索引，优先验证正确性。上线前对比原分配器、仅记账、开启 CLI 空闲、四路连续查询四组，记录 8/16 核 CPU、RSS、分配延迟、吞吐、P99/P999 和上下文切换。按实测决定是否分片。补 Bazel、TSan、UB 实机与长稳回归。
+1. **CLI 负责人**在 CLI 分支独立处理 Runtime 重建、控制帧接收额度、绑定失败清理。本仓不变更 PR #73。
+2. **内存管理负责人**确认所有实例共享同一账本，梳理存量外部增量来源，评估单模块热点和固定桶容量。内存紧张时摘要输出仍受 CLI 结果池限制。
+3. **池和宿主负责人**决定采样点和生命周期，使用真实设备验证隔离、恢复和重建。由宿主保活上下文，停采后再注销命令。
+4. **集成验证**补 Bazel 目标并在 8/16 核 Pod 复测 CPU、RSS、P99/P999、业务吞吐与长稳。微基准只衡量账本本身。
 
-首版不替换系统 malloc，不自动接管存量内存池，不改变 UTE 热路径，不改其他模块的配置、线程或构建文件。实际合入前由对应负责人确认接入点。
+本仓没有替换系统分配器、接管已有内存池或改动上游构建文件。可选宿主测试仅在本项目构建目录中编译依赖。

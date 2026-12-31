@@ -6,7 +6,8 @@ namespace metering
 // Informational gauges only. Never feed periodic samples to external().
 struct PoolView
 {
-    Bytes charged{}, registered{}, peak_capacity{}, pins{}, quarantined_segments{};
+    Bytes charged{}, registered{}, peak_capacity{}, pins{}, quarantined_segments{}, reserved_va{}, small_live{},
+        large_live{}, grow_errors{}, retire_errors{};
 };
 class PoolCache
 {

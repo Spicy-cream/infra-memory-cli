@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as folder:
             result = sp.run([sys.argv[2], "--dir", folder], input="\n".join(commands)+"\n",
                             text=True, capture_output=True, timeout=8, check=True)
             print(result.stdout)
-            for fragment in ("current=288", "live=256 external=32", "charged=8192"):
+            for fragment in ("current=288", "live=256 external=32", "charged=16777216 registered=16777216", "small_live=1 large_live=0"):
                 if fragment not in result.stdout:
                     raise RuntimeError(fragment)
         finally:
