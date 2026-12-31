@@ -1,0 +1,4 @@
+/build/
+/host-build/
+/build-*/
+/__pycache__/
