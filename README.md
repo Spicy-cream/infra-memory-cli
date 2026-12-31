@@ -187,3 +187,21 @@ host_test.cpp 以真实 IAllocator 与 IMemoryStats 头文件编译，用实际 
 4. **集成验证**补 Bazel 目标并在 8/16 核 Pod 复测 CPU、RSS、P99/P999、业务吞吐与长稳。微基准只衡量账本本身。
 
 本仓没有替换系统分配器、接管已有内存池或改动上游构建文件。可选宿主测试仅在本项目构建目录中编译依赖。
+
+## 高水位压测
+
+完整 Git 克隆中运行下列命令。需要 Linux、Python 3.8+ 和支持 C++17 的 g++。CPU 集合按实际允许范围选择，输出目录必须尚未创建。
+
+```bash
+taskset -c 0-15 python3 pressure.py --out run16 --rounds 5 --iterations 20000
+cat run16/summary.csv
+```
+
+离线机器可先在完整克隆中执行以下命令，传输压缩包后解压并进入 pressure-src，运行上述命令。脚本校验三版头文件的 SHA-256，不依赖上游仓库、硬件或网络。GitHub 的单版本源码 ZIP 缺少历史提交，请使用完整克隆或离线包。
+
+```bash
+python3 pressure.py --export pressure-src
+tar czf pressure-src.tar.gz pressure-src
+```
+
+每次输出 environment.txt、raw.csv、summary.csv。详见 [高水位验证](VALIDATION.md)。
