@@ -78,3 +78,15 @@ python3 compare.py results/handoff-v0.1.csv results/handoff-v0.2.csv
 ~~~
 
 Clang ASan + UBSan 使用 -fsanitize=address,undefined -fno-omit-frame-pointer，运行时开启泄漏检测和 UBSan 错误即停。TSan 独立构建使用 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -fno-pie 及链接选项 -no-pie。Release 含宿主 5 项各连续通过 20 次，ASan + UBSan 含宿主 5/5，TSan 独立 4/4。
+
+## 6. v0.2 ARM 集群和真实 URMA 补测
+
+代码基线 b760cc7。以下为现场测试人员提供的汇总，设备程序及原始日志未随仓库发布。与前述 WSL CPU 测试分开记录。
+
+- 独立构建、20 轮 CTest、ASan/UBSan、TSan、CLI 示例和完整 UDS 联调均通过。关闭硬件后端的上游池单测 1/1，PR #73 测试 76/76。ARM 单线程基本持平，多模块并发收益明显，P99 降低约 30%–80%。未绑核、负载约 4，绝对吞吐约为 WSL 的一半，跨平台差异未做归因实验。
+- 真实设备 eid_index=0，申请 token 后初始化 16 MiB 池，执行 Allocate、Pin、LookupLocalSeg、DataToBlock、释放及 UnInit，连续 10 轮通过。charged 和 registered 各 16777216 B，大小块各 1，pins=2，peak_capacity=69632 B。注销后缓存失效。
+- 持有 Pin 时 UnInit 等待 200 ms 返回 MEM_ERR，仍可读 pins=1、注册量 16 MiB，释放后重试成功。注入注销失败后隔离段与 retireFailures 各 1，计费与注册量保持，重试后清零。覆盖 Pin 生命周期和注销失败，未证明全部在途 DMA 场景。
+- 同 8 核共跑 CLI、host、stress、benchmark 时，BRPC 中位吞吐从 80204 降至 67236 QPS，时延从 49 升至 58 µs。约 −16% 和 +18% 反映竞争负载，尚未测量进程内接入成本。
+- 4 万个合成对象每个 256 B 和 1 KiB 时，RSS 分别约 313.7 和 1081.7 B/对象。前者 current=10.24 MB，耗时 5 ms。4 万个池内 4 KiB 块对应注册量 176 MiB，RSS 约 180.5 MB，分配 10 ms、释放 4 ms。真实连接还有其他开销。
+- 4096 B 额度耗尽时 summary、modules、pool 返回正常，current=4096、failed=1，释放后恢复。未覆盖系统全面 OOM。
+- taskset 限制 8 核和 16 核各 300 秒，分别 2198、1626 轮，零失败。stress RSS 17.9 MB，host 19.1 MB。小时级长稳待测。
