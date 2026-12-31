@@ -20,7 +20,7 @@ extern "C" void *__wrap_malloc(size_t n)
 }
 int main()
 {
-    metering::Ledger<2> m(4096);
+    metering::Ledger<2> m(4096, {4096, 0});
     std::thread blocked([&] {
         fail_next = true;
         if (m.allocate(0, 4096))
@@ -29,14 +29,14 @@ int main()
     while (!entered.load())
         std::this_thread::yield();
     auto s = m.snapshot();
-    if (s.current || s.pending != 4096 || m.allocate(1, 1))
+    if (s.rows[0].pending != 4096 || s.current || s.pending != 4096 || m.allocate(1, 1))
         std::abort();
     if (!m.external(1, 32, true) || m.external(0, UINT64_MAX, true))
         std::abort();
     proceed = true;
     blocked.join();
     s = m.snapshot();
-    if (s.current != 32 || s.pending || s.rows[0].failures != 1 || s.rows[1].failures != 1)
+    if (s.rows[0].pending || s.current != 32 || s.pending || s.rows[0].failures != 1 || s.rows[1].failures != 1)
         return 1;
     if (!m.external(1, 32, false))
         return 2;

@@ -1,10 +1,39 @@
 # Infra CLI 与内存管理总体设计及开发方案
 
-**v0.2 · CPU 联调版 · Linux / C++17**
+**v0.3 · CPU 联调版 · Linux / C++17**
 
 先统一内存归属和统计，再逐步迁移分配入口。已有内存池继续管理注册段、块引用和回收。已有 CLI 继续负责会话、命令注册、执行与分页。本仓实现通用内存账本、池快照缓存和三个只读查询，默认构建不依赖业务仓库。
 
 [v0.2 实现、预算边界、测试与性能报告](VALIDATION.md)
+
+## v0.3 接入说明
+
+基于 dev_110 的 3d7c465a 和 CLI PR #73 的 1f74400e。外部仓库只参与编译，原接口及实现保持不变。历史硬件记录对应 [v0.2 标签](https://github.com/Spicy-cream/infra-memory-cli/tree/v0.2)。
+
+~~~cpp
+using namespace metering;
+std::array<Bytes, count> caps{};
+caps[index(Id::kInfraCli)] = 1ULL << 20;
+auto service = std::make_shared<Service>(64ULL << 20, caps);
+auto owner = Id::kInfraCli;
+service->report(owner, 3, 1, 1, 4096); // 来源 3，代际 1，首份存量
+service->report(owner, 3, 1, 1, 4096); // Duplicate
+service->report(owner, 3, 1, 2, 0);    // 归零，保留版本
+~~~
+
+### 两级预算
+
+全局和各模块上限均以字节表示，0 表示该级不限额。构造时设置，默认沿用原构造方式。启用模块上限后，在该模块锁内检查已用量与在途预留，再用全局 CAS 预留，锁外分配。系统失败后两级同时退款。未配置的模块保留原快速路径。modules 中 cap 为模块上限，pending_capped 仅统计启用模块上限后的在途字节，rejected 包含两级额度拒绝。summary 的 pending 仍含所有模块。外部存量可能令余额超限，后续直接申请将受限。
+
+### 外部来源的唯一计费规则
+
+- 每个模块提供 64 个固定来源槽，编号 0–63。每个来源发布一份完整存量，用非零代际和版本按字典序递增。新值只结算差额。新代际首次上报应包含此来源尚未释放的全部资源。若两代同时独立持有资源，使用不同来源槽。
+- 同版本同值返回 Duplicate，同版本异值返回 Conflict，旧版本返回 Stale。归零后仍保留代际与版本，防止迟到消息复活已释放的资源。Invalid 和 Overflow 不改变已接受版本。modules 的 tracked 包含在 external 内，duplicate 和 stale 是累计事件数。
+- 旧 RecordExternalAlloc / Free 继续接受成对增量，无法从字节数判断是否重放。旧接口只能冲减自己的余额。每项资源只能走一种接口，禁止对同一资源同时提交存量和增量。UTE 池样本继续只读展示。接入方须将可重试的上报切换至 report 才能获得幂等保证。
+
+### CLI 最小诊断资源
+
+每个 Service 在构造时内置一个独占的 512 B 摘要缓冲，和账本索引一样属于固定管理开销，部署时单独预留。summary 使用有界格式化，回调同步消费 string_view，不能保存视图。并发争用立即返回 QUERY_BUSY，异常退出自动归还。账本打满时依然可生成摘要。PR #73 的作业、结果页、连接及系统内存仍有各自限制，无法保证系统 OOM 或结果池耗尽后的远程交付。
 
 ## 1. 基线与结论
 
@@ -12,7 +41,7 @@
 
 | 基线 | 核对位置 | 结论 |
 |---|---|---|
-| dev_110 · 77db4979 | docs/new_arch 下的 mempool.md、UTE I/O 调度设计、UBP 南北向接口设计 | 池负责注册与回收。调度和 UBP 都需要公共统计和命令入口 |
+| dev_110 · 3d7c465a | docs/new_arch 下的 mempool.md、UTE I/O 调度设计、UBP 南北向接口设计 | 池负责注册与回收。调度和 UBP 都需要公共统计和命令入口 |
 | 同一版本 | src/infra、src/ubp/include/infra 下的 i_infra_runtime.h、infra_allocator.h、infra_types.h、infra_cli.h | 当前公共契约放在 UBP 目录。沿用 ModuleId、IAllocator、IMemoryStats。移动头文件需要单独协调 |
 | V1 · 2ce376fe | src/ubsocket/csrc/common 下的 ubsocket_memory_budget.*、ubsocket_obj_statistics.h 及 core/ubsocket_bigdata.cpp | 连接额度、对象计数和通用内存记账分层处理 |
 | PR #73 · 1f74400e | src/infra/cli 的 commands/cli_commands.*、registry/command.h、server/cli_server.cpp | 复用命令组、只读回调、限额输出与注销排空。该提交作为独立依赖验证 |
@@ -79,7 +108,7 @@ V1 的发送等待、RX 链表标志及底层释放函数依赖连接和 UMQ。�
 | 已由其他分配器取得的独立资源 | RecordExternalAlloc 和 RecordExternalFree 成对上报增量 | 是 |
 | 已计费池内的块、注册范围、周期采样 | PoolCache 覆盖上次样本 | 否 |
 
-current = 所有模块的 live + external。pending 参与准入，不进入成功分配的峰值。外部接口没有拒绝返回值，已发生的分配需如实记录，即使超过上限。后续直接申请受限，直到额度恢复。外部释放超过该模块外部余额时拒绝并增加 bad_events。外部增量缺少资源标识，提供方负责事件唯一性。
+current = 所有模块的 live + external。pending 参与准入，不进入成功分配的峰值。外部接口没有拒绝返回值，已发生的分配需如实记录，即使超过上限。后续直接申请受限，直到额度恢复。外部释放超过该模块外部余额时拒绝并增加 bad_events。旧增量接口缺少资源标识，提供方负责事件唯一性。可重复发布的存量数据采用下述 report 接口。
 
 重点检查 src/ute/sched/ute_sched_bridges.h 的 InfraSchedBridge::ReportMemory。它向增量接口传入 TotalBytes()。如果宿主周期调用并传入全量，累计量将持续放大。接入前确认调用次数。一周期一次的采样应覆盖前值，或由独占的适配器按代际计算差额并在退出时结清。本仓未改调度代码。
 
@@ -140,11 +169,11 @@ host_test.cpp 以真实 IAllocator 与 IMemoryStats 头文件编译，用实际 
 
 | 已执行场景 | 结果 |
 |---|---|
-| Linux / GCC Release 含宿主 | 5/5 通过，各项重复 20 轮 |
-| Clang ASan + UBSan 含宿主 | 5/5 通过 |
-| Clang TSan 独立测试 | 4/4 通过 |
+| Linux / GCC Release 含宿主 | 6/6 通过，各项重复 20 轮 |
+| Clang ASan + UBSan 含宿主 | 6/6 通过 |
+| Clang TSan 独立测试 | 5/5 通过 |
 | 并发和异常 | 8 线程各 2 万次混合记账，同时读取快照与重置峰值。另测系统申请失败、跨线程归还、预算争抢、注册失败后重启 |
-| UDS 查询 | 256 B 直接申请 + 32 B 外部增量 = 288 B。真实池统计 16 MiB，重复读取不增加总数 |
+| UDS 查询 | 4064 B 直接申请 + 32 B 版本化存量 = 4096 B。账本打满后可读三条命令，池统计 16 MiB |
 
 ## 7. 合入前分工
 

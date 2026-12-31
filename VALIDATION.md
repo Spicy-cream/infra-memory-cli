@@ -90,3 +90,30 @@ Clang ASan + UBSan 使用 -fsanitize=address,undefined -fno-omit-frame-pointer�
 - 4 万个合成对象每个 256 B 和 1 KiB 时，RSS 分别约 313.7 和 1081.7 B/对象。前者 current=10.24 MB，耗时 5 ms。4 万个池内 4 KiB 块对应注册量 176 MiB，RSS 约 180.5 MB，分配 10 ms、释放 4 ms。真实连接还有其他开销。
 - 4096 B 额度耗尽时 summary、modules、pool 返回正常，current=4096、failed=1，释放后恢复。未覆盖系统全面 OOM。
 - taskset 限制 8 核和 16 核各 300 秒，分别 2198、1626 轮，零失败。stress RSS 17.9 MB，host 19.1 MB。小时级长稳待测。
+
+## 7. v0.3 本地回归与性能
+
+上游 dev_110 为 3d7c465a，CLI PR #73 为 1f74400e。第 6 节现场记录仅适用于 v0.2。本轮为 WSL CPU 联调，未重跑 ARM、URMA 真机或进程内 BRPC。
+
+- Release 6/6 各连续通过 20 轮，ASan + UBSan 含宿主 6/6，TSan 独立测试 5/5。
+- 16 线程同时争抢模块的 64 B 额度，每次 16 B。另测全局限额、模块间隔离、预留期间 malloc 失败退款。16000 次并发存量上报最终为 1000 B，旧代、重复、冲突及溢出均不覆盖有效值。
+- 真实 CLI 经 UDS 返回 current=4096、pending=0、diagnostic_bytes=512。模块 live=4064、external=32、tracked=32、duplicate=1、rejected=1。池为 16 MiB。摘要回调重入立即拒绝，抛异常后可继续输出。测试覆盖账本满额，未覆盖宿主 CLI 结果池耗尽或系统 OOM。
+
+沿用第 4 节首组微基准，固定全局上限 1 MiB，模块限额列每模块设为 64 KiB。每格为百万对/秒和抽样 P99 纳秒，取五轮中位数。
+
+| 线程 / 模块 | v0.2 同机重跑 | v0.3 默认 | v0.3 模块限额 |
+|---|---:|---:|---:|
+| 1 / 1 | 23.32 / 69 | 23.45 / 61 | 18.87 / 84 |
+| 4 / 1 | 6.98 / 13386 | 7.23 / 13206 | 6.03 / 14845 |
+| 4 / 4 | 9.18 / 817 | 9.16 / 1221 | 8.04 / 798 |
+| 8 / 1 | 5.36 / 25759 | 5.89 / 24785 | 4.54 / 30470 |
+| 8 / 8 | 8.66 / 1929 | 8.33 / 2900 | 7.44 / 1911 |
+
+本轮启用模块限额多一次模块锁预留，吞吐较 v0.2 低约 12%–19%。默认路径在 4/4 和 8/8 的抽样 P99 上升约 50%。未绑核，不能将单轮对照直接外推至业务。部署前应在目标机复核热点模块。
+
+~~~sh
+g++ -std=c++17 -O3 -DNDEBUG -pthread -DBENCH_MODULE_LIMITS benchmark.cpp -o build/capped
+./build/capped > build/capped.csv
+python3 compare.py results/compare03-base.csv results/compare03-new.csv
+python3 compare.py results/compare03-base.csv results/capped03.csv
+~~~

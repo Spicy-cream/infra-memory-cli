@@ -2,8 +2,10 @@
 // Optional, compiled against the host's own headers.
 #include "pool.hpp"
 #include <commands/cli_commands.h>
+#include <cstdio>
 #include <infra/infra_allocator.h>
 #include <mempool.h>
+#include <string_view>
 
 namespace metering
 {
@@ -26,8 +28,40 @@ class Service final : public host::IAllocator, public host::IMemoryStats
   public:
     Ledger<count> ledger;
     PoolCache pool;
-    explicit Service(Bytes limit = 0) : ledger(limit)
+    // Dedicated, bounded workspace owned by the service, independent of business allocations.
+  private:
+    std::atomic_flag summary_busy = ATOMIC_FLAG_INIT;
+    std::array<char, 512> summary_buffer{};
+
+  public:
+    explicit Service(Bytes limit = 0, const std::array<Bytes, count> &limits = {}) : ledger(limit, limits)
     {
+    }
+    template <class Sink> bool summary(Sink &&emit)
+    {
+        if (summary_busy.test_and_set(std::memory_order_acquire))
+            return false;
+        struct ReturnSlot
+        {
+            std::atomic_flag &flag;
+            ~ReturnSlot()
+            {
+                flag.clear(std::memory_order_release);
+            }
+        } slot{summary_busy};
+        auto s = ledger.snapshot();
+        int n = std::snprintf(summary_buffer.data(), summary_buffer.size(),
+                              "current=%ju peak=%ju pending=%ju limit=%ju bad_events=%ju diagnostic_bytes=%zu\n",
+                              uintmax_t(s.current), uintmax_t(s.peak), uintmax_t(s.pending), uintmax_t(s.limit),
+                              uintmax_t(s.bad_events), summary_buffer.size());
+        if (n <= 0 || static_cast<size_t>(n) >= summary_buffer.size())
+            return false;
+        emit(std::string_view(summary_buffer.data(), static_cast<size_t>(n)));
+        return true;
+    }
+    auto report(Id owner, size_t source, Bytes generation, Bytes revision, Bytes bytes)
+    {
+        return ledger.report(index(owner), source, generation, revision, bytes);
     }
     void *Alloc(size_t n, Id id, size_t a = alignof(std::max_align_t)) override
     {
@@ -102,10 +136,8 @@ inline cli::Registration install(cli::Runtime &runtime, const std::string &id, s
                 "infra memory show",
                 {cli::ReadOnly("summary", "Accounting totals in bytes",
                                [service](const cli::Query &, cli::CliWriter &out) {
-                                   auto s = service->ledger.snapshot();
-                                   out.Printf("current=%ju peak=%ju pending=%ju limit=%ju bad_events=%ju\n",
-                                              uintmax_t(s.current), uintmax_t(s.peak), uintmax_t(s.pending),
-                                              uintmax_t(s.limit), uintmax_t(s.bad_events));
+                                   if (!service->summary([&](std::string_view text) { out.Print(text); }))
+                                       out.Error("QUERY_BUSY");
                                }),
                  cli::ReadOnly("modules", "Bytes per owner",
                                [service](const cli::Query &, cli::CliWriter &out) {
@@ -113,9 +145,13 @@ inline cli::Registration install(cli::Runtime &runtime, const std::string &id, s
                                    for (size_t i = 0; i < count; ++i)
                                    {
                                        auto &r = s.rows[i];
-                                       if (!out.Printf("%s live=%ju external=%ju peak=%ju failed=%ju\n",
-                                                       host::ModuleIdToName(static_cast<Id>(i)), uintmax_t(r.live),
-                                                       uintmax_t(r.external), uintmax_t(r.peak), uintmax_t(r.failures)))
+                                       if (!out.Printf(
+                                               "%s live=%ju external=%ju peak=%ju failed=%ju cap=%ju "
+                                               "pending_capped=%ju rejected=%ju tracked=%ju duplicate=%ju stale=%ju\n",
+                                               host::ModuleIdToName(static_cast<Id>(i)), uintmax_t(r.live),
+                                               uintmax_t(r.external), uintmax_t(r.peak), uintmax_t(r.failures),
+                                               uintmax_t(r.limit), uintmax_t(r.pending), uintmax_t(r.rejected),
+                                               uintmax_t(r.tracked), uintmax_t(r.duplicates), uintmax_t(r.stale)))
                                            break;
                                    }
                                }),

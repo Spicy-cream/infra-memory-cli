@@ -17,6 +17,7 @@ using Bytes = std::uint64_t;
 struct Row
 {
     Bytes live{}, external{}, peak{}, allocations{}, frees{}, failures{};
+    Bytes limit{}, pending{}, rejected{}, tracked{}, duplicates{}, stale{};
     Bytes total() const
     {
         return live + external;
@@ -43,10 +44,15 @@ template <size_t N> class Ledger
         Bytes bytes;
     };
     static constexpr size_t buckets = 4096;
+    struct Source
+    {
+        Bytes generation{}, revision{}, value{};
+    };
     struct alignas(64) Account
     {
         mutable std::mutex mu;
         Row row;
+        std::array<Source, 64> sources{};
         std::array<Block *, buckets> head{};
     };
     std::unique_ptr<Account[]> accounts_{new Account[N]};
@@ -126,8 +132,10 @@ template <size_t N> class Ledger
     }
 
   public:
-    explicit Ledger(Bytes limit = 0) : limit_(limit)
+    explicit Ledger(Bytes limit = 0, const std::array<Bytes, N> &limits = {}) : limit_(limit)
     {
+        for (size_t i = 0; i < N; ++i)
+            accounts_[i].row.limit = limits[i];
     }
     ~Ledger()
     {
@@ -172,17 +180,42 @@ template <size_t N> class Ledger
     {
         constexpr auto max = std::numeric_limits<size_t>::max();
         if (owner >= N || !n || !alignment || (alignment & (alignment - 1)) ||
-            n > max - sizeof(Block) - (alignment - 1) || !reserve(n, limit_ ? limit_ : ceiling))
+            n > max - sizeof(Block) - (alignment - 1))
         {
             fail(owner);
+            return nullptr;
+        }
+        auto &account = accounts_[owner];
+        auto &row = account.row;
+        // Limits are immutable. Uncapped accounts retain the v0.2 fast path.
+        if (row.limit)
+        {
+            std::lock_guard<std::mutex> guard(account.mu);
+            if (row.total() > row.limit || row.pending > row.limit - row.total() ||
+                n > row.limit - row.total() - row.pending || !reserve(n, limit_ ? limit_ : ceiling))
+            {
+                ++row.rejected;
+                ++row.failures;
+                return nullptr;
+            }
+            row.pending += n;
+        }
+        else if (!reserve(n, limit_ ? limit_ : ceiling))
+        {
+            std::lock_guard<std::mutex> guard(account.mu);
+            ++row.rejected;
+            ++row.failures;
             return nullptr;
         }
         size_t room = n + alignment - 1;
         auto raw = std::malloc(sizeof(Block) + room);
         if (!raw)
         {
+            std::lock_guard<std::mutex> guard(account.mu);
             charged_.fetch_sub(n, relaxed);
-            fail(owner);
+            if (row.limit)
+                row.pending -= n;
+            ++row.failures;
             return nullptr;
         }
         void *p = static_cast<unsigned char *>(raw) + sizeof(Block);
@@ -192,6 +225,8 @@ template <size_t N> class Ledger
         std::lock_guard<std::mutex> g(a.mu);
         auto &head = a.head[k];
         head = new (raw) Block{head, p, n};
+        if (row.limit)
+            row.pending -= n;
         a.row.live += n;
         add(a.row, n);
         return p;
@@ -226,6 +261,64 @@ template <size_t N> class Ledger
         std::free(b);
         return true;
     }
+    enum class Update
+    {
+        Applied,
+        Duplicate,
+        Stale,
+        Conflict,
+        Invalid,
+        Overflow
+    };
+    // Absolute bytes per (owner,source). Retain zero samples as tombstones.
+    Update report(size_t owner, size_t source, Bytes generation, Bytes revision, Bytes bytes)
+    {
+        if (owner >= N || source >= accounts_[owner].sources.size() || !generation || !revision)
+        {
+            bad_.fetch_add(1, relaxed);
+            return Update::Invalid;
+        }
+        auto &a = accounts_[owner];
+        std::lock_guard<std::mutex> guard(a.mu);
+        auto &last = a.sources[source];
+        auto &r = a.row;
+        if (generation < last.generation || (generation == last.generation && revision < last.revision))
+        {
+            ++r.stale;
+            return Update::Stale;
+        }
+        if (generation == last.generation && revision == last.revision)
+        {
+            if (last.value != bytes)
+            {
+                bad_.fetch_add(1, relaxed);
+                return Update::Conflict;
+            }
+            ++r.duplicates;
+            return Update::Duplicate;
+        }
+        if (bytes > last.value)
+        {
+            auto delta = bytes - last.value;
+            if (!reserve(delta, ceiling))
+            {
+                bad_.fetch_add(1, relaxed);
+                return Update::Overflow;
+            }
+            r.tracked += delta;
+            r.external += delta;
+            add(r, delta);
+        }
+        else if (bytes < last.value)
+        {
+            auto delta = last.value - bytes;
+            r.tracked -= delta;
+            r.external -= delta;
+            debit(r, delta);
+        }
+        last = {generation, revision, bytes};
+        return Update::Applied;
+    }
     bool external(size_t owner, Bytes n, bool increase)
     {
         if (owner >= N || !n)
@@ -248,7 +341,7 @@ template <size_t N> class Ledger
         }
         else
         {
-            if (n > r.external)
+            if (n > r.external - r.tracked)
             {
                 bad_.fetch_add(1, relaxed);
                 return false;

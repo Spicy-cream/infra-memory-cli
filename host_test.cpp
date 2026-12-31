@@ -9,13 +9,16 @@ int main(int argc, char **argv)
         return 1;
     cli::Runtime runtime;
     auto id = runtime.Start({argv[1], "memory"});
-    auto service = std::make_shared<Service>(4096);
+    std::array<Bytes, count> limits{};
+    limits[index(Id::kInfraCli)] = 4096;
+    auto service = std::make_shared<Service>(4096, limits);
     auto reg = install(runtime, id, service);
     if (!reg)
         return 2;
     auto owner = Id::kInfraCli;
     auto p = service->Calloc(4, 64, owner);
-    service->RecordExternalAlloc(owner, 32);
+    service->report(owner, 1, 1, 1, 32);
+    service->report(owner, 1, 1, 1, 32);
     if (!p || service->QueryAll().total_current_bytes != 288 || service->QueryModule(owner).current_bytes != 288)
         return 3;
     auto &pool = UTE::MemPool::GetInstance();
@@ -44,13 +47,26 @@ int main(int argc, char **argv)
     auto remaining = service->Alloc(4096 - 288, owner);
     if (!remaining || service->Alloc(1, owner))
         return 11;
-    service->Free(remaining, owner);
+    try
+    {
+        service->summary([](auto) { throw 1; });
+        return 16;
+    }
+    catch (int)
+    {
+    }
+    if (!service->summary([&](auto line) {
+            if (line.find("current=4096 ") == std::string_view::npos || service->summary([](auto) {}))
+                std::abort();
+        }))
+        return 15;
     std::cout << id << std::endl;
     std::string line;
     std::getline(std::cin, line);
     if (!cli::commands::UnregisterCommands(runtime, reg))
         return 4;
-    service->RecordExternalFree(owner, 32);
+    service->Free(remaining, owner);
+    service->report(owner, 1, 1, 2, 0);
     service->Free(p, owner);
     runtime.Stop(id);
     PoolView view;

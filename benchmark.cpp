@@ -16,7 +16,13 @@ int main()
                 continue;
             for (int run = 0; run < 6; ++run)
             {
+#ifdef BENCH_MODULE_LIMITS
+                std::array<metering::Bytes, 8> caps{};
+                caps.fill(65536);
+                metering::Ledger<8> m(1 << 20, caps);
+#else
                 metering::Ledger<8> m(1 << 20);
+#endif
                 std::atomic<int> ready{0};
                 std::atomic<bool> go{false};
                 std::vector<std::thread> workers;
