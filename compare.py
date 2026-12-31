@@ -11,8 +11,8 @@ def load(path):
         for row in csv.DictReader(stream):
             key = int(row["workers"]), int(row["owners"])
             groups[key].append((int(row["pairs_per_sec"]), int(row["p99_sample_ns"])))
-    if not groups or any(len(rows) != 5 for rows in groups.values()):
-        raise ValueError("expected five rounds per group")
+    if not groups or any(len(rows) not in (5, 15) for rows in groups.values()):
+        raise ValueError("expected five or fifteen rounds per group")
     return {key: tuple(map(statistics.median, zip(*rows))) for key, rows in groups.items()}
 
 

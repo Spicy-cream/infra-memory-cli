@@ -117,3 +117,25 @@ g++ -std=c++17 -O3 -DNDEBUG -pthread -DBENCH_MODULE_LIMITS benchmark.cpp -o buil
 python3 compare.py results/compare03-base.csv results/compare03-new.csv
 python3 compare.py results/compare03-base.csv results/capped03.csv
 ~~~
+
+## 8. v0.3.1 额度复用与三版对照
+
+宿主联编使用 dev_110 3d7c465a、CLI PR #73 1f74400e，未修改上游。Release 6/6 连续 20 轮通过，ASan + UBSan 6/6、独立 TSan 5/5 通过。新增跨模块借满、局部额度不足补差、外部上报跨限、超限释放、恢复和峰值校验。宿主测试使用 CPU 注册替身与实际 UDS。此轮未在 ARM、URMA 或 BRPC 进程中测量。
+
+WSL x86-64，统一使用本版 benchmark.cpp，分别配 v0.2 标签、fc38d92、当前 memory.hpp。g++ -O3 -DNDEBUG -std=c++17 -pthread，on 追加 -DBENCH_MODULE_LIMITS。taskset -c 0-15 限制 CPU 集合，线程可迁移。每版运行三次，调整版本顺序，每次预热一轮、记录五轮。全局 1 MiB，on 每模块 64 KiB。每线程 50000 次 256 B 申请释放，每 64 次采样一次。表中为 15 轮吞吐和各轮采样 P99 的中位数，单位为百万对/秒和 ns。v0.2 不支持模块限额。
+
+|线程/模块|v0.2|v0.3 关|v0.3.1 关|v0.3 开|v0.3.1 开|
+|---|---:|---:|---:|---:|---:|
+|1/1|23.24 / 67|22.84 / 69|20.89 / 78|18.55 / 81|22.23 / 70|
+|4/1|6.91 / 13727|7.41 / 13938|7.07 / 14193|5.64 / 15172|7.42 / 14008|
+|4/4|10.39 / 757|10.93 / 740|19.64 / 409|7.30 / 1176|18.20 / 418|
+|8/1|5.36 / 25785|5.69 / 27160|5.48 / 28553|4.52 / 31236|5.36 / 29355|
+|8/8|8.70 / 2010|10.14 / 2745|18.10 / 923|6.87 / 2650|17.12 / 933|
+
+预算开启时多模块吞吐为 v0.3 的 2.49 倍，P99 下降约 64%–65%。关闭预算且共用一个模块时，统一准入多一次模块锁，吞吐下降约 4%–9%。短周期重复释放有利于额度复用，结果不能外推到持续接近全局上限、长持有或 RPC 业务。原始数据在 results/perf4-*.csv，复核可运行以下命令。
+
+```bash
+python3 compare.py results/perf4-fc38d92-on.csv results/perf4-current-on.csv
+python3 compare.py results/perf4-fc38d92-off.csv results/perf4-current-off.csv
+python3 compare.py results/perf4-v0.2-off.csv results/perf4-current-on.csv
+```

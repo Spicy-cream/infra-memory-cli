@@ -16,6 +16,25 @@ int main()
 {
     using L = Ledger<3>;
     using U = L::Update;
+    // Reclaim idle credit across owners, including a partial local hit.
+    L budget(128, {64, 0, 128});
+    auto seed = budget.allocate(0, 64);
+    CHECK(seed && budget.release(seed, 0));
+    CHECK(!budget.snapshot().pending && !budget.allocate(0, 65));
+    auto full = budget.allocate(1, 128);
+    CHECK(full && !budget.allocate(0, 1) && budget.release(full, 1));
+    CHECK(budget.report(2, 1, 1, 1, 96) == U::Applied);
+    auto tail = budget.allocate(1, 32);
+    CHECK(tail && !budget.allocate(1, 1));
+    CHECK(budget.external(0, 48, true));
+    CHECK(budget.release(tail, 1) && !budget.allocate(1, 1));
+    CHECK(budget.external(0, 48, false));
+    CHECK(budget.report(2, 1, 1, 2, 0) == U::Applied);
+    auto small = budget.allocate(1, 8);
+    CHECK(small && budget.release(small, 1));
+    full = budget.allocate(1, 128);
+    CHECK(full && budget.release(full, 1));
+    CHECK(!budget.snapshot().pending && budget.snapshot().peak == 176);
     L m(256, {64, 256, 0});
     auto a = m.allocate(0, 64);
     CHECK(a && !m.allocate(0, 1));

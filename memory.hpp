@@ -10,6 +10,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <utility>
 
 namespace metering
 {
@@ -51,15 +53,17 @@ template <size_t N> class Ledger
     struct alignas(64) Account
     {
         mutable std::mutex mu;
+        Bytes spare{};
         Row row;
         std::array<Source, 64> sources{};
         std::array<Block *, buckets> head{};
     };
     std::unique_ptr<Account[]> accounts_{new Account[N]};
     const Bytes limit_;
-    // charged includes in-progress reservations. Per-owner locks publish rows;
+    // charged includes pending bytes and reclaimable spare credit. Per-owner locks publish rows;
     // atomic arithmetic supplies one total order per counter.
-    std::atomic<Bytes> charged_{0}, live_{0}, peak_{0}, bad_{0};
+    std::atomic<Bytes> charged_{0};
+    alignas(64) std::atomic<Bytes> live_{0}, peak_{0}, bad_{0};
     static constexpr auto relaxed = std::memory_order_relaxed;
     static size_t slot(void *p)
     {
@@ -119,7 +123,15 @@ template <size_t N> class Ledger
         auto b = *link;
         *link = b->next;
         a.row.live -= b->bytes;
-        debit(a.row, b->bytes);
+        // Retain only budget credit, never the allocation.
+        if (b->bytes <= 65536 - a.spare && (!limit_ || charged_.load(relaxed) <= limit_))
+        {
+            a.spare += b->bytes;
+            live_.fetch_sub(b->bytes, relaxed);
+            ++a.row.frees;
+        }
+        else
+            debit(a.row, b->bytes);
         return b;
     }
     // Full snapshots and peak resets acquire accounts in ascending order.
@@ -129,6 +141,70 @@ template <size_t N> class Ledger
         for (size_t i = 0; i < N; ++i)
             locks[i] = std::unique_lock<std::mutex>(accounts_[i].mu);
         return locks;
+    }
+
+    void reclaim()
+    {
+        Bytes unused = 0;
+        for (size_t i = 0; i < N; ++i)
+            unused += std::exchange(accounts_[i].spare, 0);
+        charged_.fetch_sub(unused, relaxed);
+    }
+    enum class Decision
+    {
+        Accepted,
+        Rejected,
+        Pressure
+    };
+    Decision admit(Account &a, Bytes n)
+    {
+        auto &r = a.row;
+        if (r.limit && (r.total() > r.limit || r.pending > r.limit - r.total() || n > r.limit - r.total() - r.pending))
+        {
+            ++r.rejected;
+            ++r.failures;
+            return Decision::Rejected;
+        }
+        const Bytes local = std::min(a.spare, n);
+        if (local != n && !reserve(n - local, limit_ ? limit_ : ceiling))
+            return Decision::Pressure;
+        a.spare -= local;
+        if (r.limit)
+            r.pending += n;
+        return Decision::Accepted;
+    }
+    bool begin(Account &a, Bytes n)
+    {
+        {
+            std::lock_guard<std::mutex> lock(a.mu);
+            auto result = admit(a, n);
+            if (result != Decision::Pressure)
+                return result == Decision::Accepted;
+        }
+        // Drop the owner lock before ordered acquisition. Recheck both
+        // limits because releases and external events can race the retry.
+        auto locks = freeze();
+        reclaim();
+        auto result = admit(a, n);
+        if (result != Decision::Pressure)
+            return result == Decision::Accepted;
+        ++a.row.rejected;
+        ++a.row.failures;
+        return false;
+    }
+
+    // External growth may exceed the policy cap. Revoke spare credit
+    // before crossing it, revalidating versioned samples under all locks.
+    template <class F> auto update(Account &a, F apply)
+    {
+        {
+            std::lock_guard<std::mutex> lock(a.mu);
+            if (auto result = apply(false))
+                return *result;
+        }
+        auto locks = freeze();
+        reclaim();
+        return apply(true).value();
     }
 
   public:
@@ -166,6 +242,8 @@ template <size_t N> class Ledger
         s.current = live_.load(relaxed);
         s.peak = peak_.load(relaxed);
         s.pending = charged_.load(relaxed) - s.current;
+        for (size_t i = 0; i < N; ++i)
+            s.pending -= accounts_[i].spare;
         s.bad_events = bad_.load(relaxed);
         return s;
     }
@@ -187,26 +265,8 @@ template <size_t N> class Ledger
         }
         auto &account = accounts_[owner];
         auto &row = account.row;
-        // Limits are immutable. Uncapped accounts retain the v0.2 fast path.
-        if (row.limit)
-        {
-            std::lock_guard<std::mutex> guard(account.mu);
-            if (row.total() > row.limit || row.pending > row.limit - row.total() ||
-                n > row.limit - row.total() - row.pending || !reserve(n, limit_ ? limit_ : ceiling))
-            {
-                ++row.rejected;
-                ++row.failures;
-                return nullptr;
-            }
-            row.pending += n;
-        }
-        else if (!reserve(n, limit_ ? limit_ : ceiling))
-        {
-            std::lock_guard<std::mutex> guard(account.mu);
-            ++row.rejected;
-            ++row.failures;
+        if (!begin(account, n))
             return nullptr;
-        }
         size_t room = n + alignment - 1;
         auto raw = std::malloc(sizeof(Block) + room);
         if (!raw)
@@ -279,45 +339,48 @@ template <size_t N> class Ledger
             return Update::Invalid;
         }
         auto &a = accounts_[owner];
-        std::lock_guard<std::mutex> guard(a.mu);
-        auto &last = a.sources[source];
-        auto &r = a.row;
-        if (generation < last.generation || (generation == last.generation && revision < last.revision))
-        {
-            ++r.stale;
-            return Update::Stale;
-        }
-        if (generation == last.generation && revision == last.revision)
-        {
-            if (last.value != bytes)
+        return update(a, [&](bool exclusive) -> std::optional<Update> {
+            auto &last = a.sources[source];
+            auto &r = a.row;
+            if (generation < last.generation || (generation == last.generation && revision < last.revision))
             {
-                bad_.fetch_add(1, relaxed);
-                return Update::Conflict;
+                ++r.stale;
+                return Update::Stale;
             }
-            ++r.duplicates;
-            return Update::Duplicate;
-        }
-        if (bytes > last.value)
-        {
-            auto delta = bytes - last.value;
-            if (!reserve(delta, ceiling))
+            if (generation == last.generation && revision == last.revision)
             {
-                bad_.fetch_add(1, relaxed);
-                return Update::Overflow;
+                if (last.value != bytes)
+                {
+                    bad_.fetch_add(1, relaxed);
+                    return Update::Conflict;
+                }
+                ++r.duplicates;
+                return Update::Duplicate;
             }
-            r.tracked += delta;
-            r.external += delta;
-            add(r, delta);
-        }
-        else if (bytes < last.value)
-        {
-            auto delta = last.value - bytes;
-            r.tracked -= delta;
-            r.external -= delta;
-            debit(r, delta);
-        }
-        last = {generation, revision, bytes};
-        return Update::Applied;
+            if (bytes > last.value)
+            {
+                auto delta = bytes - last.value;
+                if (!reserve(delta, exclusive || !limit_ ? ceiling : limit_))
+                {
+                    if (!exclusive)
+                        return std::nullopt;
+                    bad_.fetch_add(1, relaxed);
+                    return Update::Overflow;
+                }
+                r.tracked += delta;
+                r.external += delta;
+                add(r, delta);
+            }
+            else if (bytes < last.value)
+            {
+                auto delta = last.value - bytes;
+                r.tracked -= delta;
+                r.external -= delta;
+                debit(r, delta);
+            }
+            last = {generation, revision, bytes};
+            return Update::Applied;
+        });
     }
     bool external(size_t owner, Bytes n, bool increase)
     {
@@ -327,29 +390,32 @@ template <size_t N> class Ledger
             return false;
         }
         auto &a = accounts_[owner];
-        std::lock_guard<std::mutex> g(a.mu);
-        auto &r = a.row;
-        if (increase)
-        {
-            if (!reserve(n, ceiling))
+        return update(a, [&](bool exclusive) -> std::optional<bool> {
+            auto &r = a.row;
+            if (increase)
             {
-                bad_.fetch_add(1, relaxed);
-                return false;
+                if (!reserve(n, exclusive || !limit_ ? ceiling : limit_))
+                {
+                    if (!exclusive)
+                        return std::nullopt;
+                    bad_.fetch_add(1, relaxed);
+                    return false;
+                }
+                r.external += n;
+                add(r, n);
             }
-            r.external += n;
-            add(r, n);
-        }
-        else
-        {
-            if (n > r.external - r.tracked)
+            else
             {
-                bad_.fetch_add(1, relaxed);
-                return false;
+                if (n > r.external - r.tracked)
+                {
+                    bad_.fetch_add(1, relaxed);
+                    return false;
+                }
+                r.external -= n;
+                debit(r, n);
             }
-            r.external -= n;
-            debit(r, n);
-        }
-        return true;
+            return true;
+        });
     }
 };
 } // namespace metering
